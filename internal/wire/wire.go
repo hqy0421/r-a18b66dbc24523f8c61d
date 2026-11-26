@@ -29,6 +29,7 @@
 //	                       slen=0 means "open start"; elen=0 means "open end"
 //	0x06 PING            (empty body)
 //	0x07 STATS           (empty body)
+//	0x08 SYNC            (empty body; explicit durability barrier)
 //
 // Statuses (response tags):
 //
@@ -45,7 +46,7 @@
 //
 // OK response bodies are opcode-specific:
 //
-//	PUT/DELETE/BATCH/PING: empty
+//	PUT/DELETE/BATCH/PING/SYNC: empty
 //	GET:    u32 vlen | val
 //	STATS:  u64 key_count | u64 bytes_on_disk
 //	READKEYRANGE: a stream of frames, each either:
@@ -116,6 +117,7 @@ const (
 	OpReadKeyRange Op = 0x05
 	OpPing         Op = 0x06
 	OpStats        Op = 0x07
+	OpSync         Op = 0x08
 )
 
 // String returns a stable name for the opcode, useful for log lines.
@@ -135,6 +137,8 @@ func (o Op) String() string {
 		return "PING"
 	case OpStats:
 		return "STATS"
+	case OpSync:
+		return "SYNC"
 	default:
 		return "UNKNOWN"
 	}

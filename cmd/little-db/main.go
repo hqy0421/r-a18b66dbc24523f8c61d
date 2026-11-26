@@ -73,6 +73,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runBatch(rest, stdin, stderr)
 	case "stats":
 		return runStats(rest, stdout, stderr)
+	case "sync":
+		return runSync(rest, stdout, stderr)
 	case "ping":
 		return runPing(rest, stdout, stderr)
 	case "-h", "--help", "help":
@@ -96,6 +98,7 @@ Subcommands:
   range    Stream a key range
   batch    Submit a batch (NDJSON on stdin with "-")
   stats    Print server stats
+  sync     Durability barrier: fsync all acknowledged writes
   ping     Health-check the server
 
 Run "little-db <subcommand> --help" for subcommand flags.`)

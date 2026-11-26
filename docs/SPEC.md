@@ -40,6 +40,8 @@ their bytes between the API call and the platter.
 - Background compaction with hint files.
 - Crash recovery on `Open`.
 - The five required API operations: `Put`, `Read`, `ReadKeyRange`, `BatchPut`, `Delete`.
+- An explicit durability barrier operation `Sync` (opcode `SYNC`) for
+  phase-aligned bulk loads.
 - TCP server with a custom length-prefixed binary protocol.
 - A minimal CLI client.
 - Async single-leader replication — **planned bonus branch only**; integration point documented here, not implemented on `main`.
@@ -153,6 +155,43 @@ rather than a key+value pair. See §7.1 for the exhaustive record table.
 - Appends a tombstone record. Idempotent.
 - Returns `nil` even if the key did not exist (no read-before-delete).
 - Tombstones are reclaimed by compaction (§7.3) after a grace period.
+
+### 4.6 `Sync() → error` (explicit durability barrier)
+
+A bulk loader streams ordinary `Put` / `Delete` / `BatchPut` calls —
+each acknowledged per §4.1 under the configured `SyncOnPut` mode, by
+default when its bytes reach the kernel page cache — and calls `Sync`
+once at the end of a phase before telling upstream it may switch.
+
+- **Durability guarantee.** A `Sync` that returns `nil` guarantees that
+  every write which had already returned successfully on the engine
+  before `Sync` was enqueued is flushed and fsynced to stable storage
+  and will survive process restart or host crash (modulo the platform
+  fsync caveats in §9). The guarantee explicitly covers batches that
+  rotated through one or more segments while in flight: rotation
+  fsyncs the sealed segment and persists the manifest (§7.5) before any
+  append lands on the new active segment, and `Sync` itself flushes and
+  fsyncs the current active segment — so every segment holding
+  acknowledged data has a durability barrier. The barrier is
+  engine-global, not per-connection.
+- **Failure is distinguishable.** Any flush/fsync required by the
+  barrier fails the call with an error wrapping `ErrSyncFailed`; it is
+  never reported as success. Callers gate phase switches on a `nil`
+  result only. Over the wire the failure is a non-OK status
+  (`INTERNAL` on an fsync error, `CLOSED` against a shut-down or
+  write-disabled engine), never an `OK` frame.
+- **No side effects on the service.** A successful `Sync` neither
+  closes the engine nor changes `SyncOnPut`; subsequent ordinary
+  requests keep their default acknowledgement semantics. It appends no
+  record and does not rotate segments on its own.
+- **Ordering.** Like every request, the barrier is serviced by the
+  single writer goroutine in enqueue order, after all previously
+  enqueued writes have been appended. A later write that lands in the
+  same group-commit burst may ride the same fsync, which only
+  strengthens its durability.
+- **Idle safety.** A `Sync` with no preceding appends still performs a
+  flush+fsync of the active segment and returns `nil` (or the fsync
+  error, should one occur).
 
 ## 5. Non-functional requirements
 

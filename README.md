@@ -50,6 +50,7 @@ In another shell:
 ./bin/little-db put   hello world
 ./bin/little-db get   hello              # → world
 ./bin/little-db stats
+./bin/little-db sync                    # explicit durability barrier
 ./bin/little-db ping
 ```
 
@@ -72,6 +73,7 @@ recipes — lives in [docs/cli.md](docs/cli.md).
 | `range`    | Stream `[--start, --end)` to stdout (`ndjson` or `raw`). |
 | `batch`    | Atomic multi-op from NDJSON (`--plain` or base64).       |
 | `stats`    | `key_count=… bytes_on_disk=…`.                           |
+| `sync`     | Durability barrier: fsync all previously acked writes.   |
 | `ping`     | `pong` on success.                                       |
 
 Every client subcommand accepts `--addr` (default `127.0.0.1:4242`,
@@ -211,6 +213,16 @@ laptop but loses data on real hardware; we handle it.
 The SPEC §2 G1 compliance test exercises this end-to-end by
 `os.Exit(0)`-ing a subprocess mid-write and verifying every persisted
 record survives in the parent.
+
+When you want async throughput for a bulk load but need one hard
+durability point before switching phases, issue an explicit barrier
+(`little-db sync`, opcode `SYNC`): it flushes and fsyncs every segment
+holding previously acknowledged writes — including segments rotated
+during the load — and returns OK only once all of it is restart-safe.
+A failed barrier returns a distinct non-OK error (never a false
+success), and it neither closes the server nor changes the default
+async acknowledgement semantics of later writes. See
+[docs/ops.md §3.1](docs/ops.md#31-explicit-durability-barrier-sync).
 
 ---
 

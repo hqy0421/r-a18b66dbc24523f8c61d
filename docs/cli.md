@@ -26,6 +26,7 @@ day-2 operations (sizing, fsync, restart) see [ops.md](ops.md).
    - [`range`](#range)
    - [`batch`](#batch)
    - [`stats`](#stats)
+   - [`sync`](#sync)
    - [`ping`](#ping)
 8. [Recipes](#recipes)
 
@@ -472,6 +473,49 @@ One line, `key=value` style:
 ```
 key_count=10000 bytes_on_disk=1142038
 ```
+
+---
+
+## `sync`
+
+Explicit durability barrier for the default asynchronous
+acknowledgement mode. Use it at the end of a load phase to make every
+previously acknowledged write restart-safe before telling upstream it
+may switch.
+
+### Synopsis
+
+```
+little-db sync [global flags]
+```
+
+Takes no positional args (any positional exits `2`).
+
+### Semantics
+
+- On success, every write acknowledged by the server before this call
+  is flushed and fsynced, including writes that triggered segment
+  rotation (and compaction) while in flight. Prints `synced` to
+  **stdout** and exits `0`.
+- A barrier failure is never reported as success: an fsync failure
+  returns the server's `INTERNAL` status (exit `3`); a shutting-down or
+  write-disabled engine returns `CLOSED` (exit `5`); transport trouble
+  exits `1`. Gate phase switches on exit `0` only.
+- `sync` does not close the server and does not change later requests'
+  default acknowledgement semantics — ordinary async puts stay async.
+- The barrier is engine-global: it covers acknowledged writes from
+  every client connection, not only this one.
+
+### Example
+
+```bash
+# Bulk-load phase (fast, async acks), then one barrier before cutover.
+little-db batch --plain - < phase-23.ndjson
+little-db sync && echo "phase 23 durable, safe to switch"
+```
+
+See [ops.md §3.1](ops.md#31-explicit-durability-barrier-sync) for the
+full durability contract.
 
 ---
 

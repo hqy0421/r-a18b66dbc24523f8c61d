@@ -197,6 +197,46 @@ func TestE2EBatchStdinNDJSON(t *testing.T) {
 	}
 }
 
+// TestE2ESyncBarrier drives the `sync` CLI subcommand: a load phase of
+// ordinary async puts followed by an explicit barrier must exit 0 and
+// print "synced", the subcommand must reject positional args, and the
+// data must still read back afterwards.
+func TestE2ESyncBarrier(t *testing.T) {
+	addr := startTestServer(t)
+
+	for _, k := range []string{"s1", "s2"} {
+		_, errb, code := invoke([]string{"put", "--addr", addr, k, "v"}, "")
+		if code != exitOK {
+			t.Fatalf("put %s: code=%d stderr=%q", k, code, errb)
+		}
+	}
+
+	out, errb, code := invoke([]string{"sync", "--addr", addr}, "")
+	if code != exitOK {
+		t.Fatalf("sync: code=%d stderr=%q", code, errb)
+	}
+	if strings.TrimSpace(out) != "synced" {
+		t.Fatalf("sync stdout = %q want %q", out, "synced")
+	}
+
+	// Reads still work and ordinary async puts keep their semantics
+	// after the barrier.
+	out, _, code = invoke([]string{"get", "--addr", addr, "s1"}, "")
+	if code != exitOK || out != "v" {
+		t.Fatalf("get after sync: code=%d out=%q", code, out)
+	}
+	_, _, code = invoke([]string{"put", "--addr", addr, "s3", "v"}, "")
+	if code != exitOK {
+		t.Fatalf("put after sync: code=%d", code)
+	}
+
+	// Positional args are usage errors.
+	_, _, code = invoke([]string{"sync", "--addr", addr, "junk"}, "")
+	if code != exitUsage {
+		t.Fatalf("sync with positional: code=%d want exitUsage=%d", code, exitUsage)
+	}
+}
+
 func TestE2EUsageErrors(t *testing.T) {
 	cases := []struct {
 		name string

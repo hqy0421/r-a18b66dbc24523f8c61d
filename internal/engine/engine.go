@@ -105,6 +105,18 @@ var (
 	// restart — Open's sweepOrphans will reconcile whichever side of
 	// the rename survived.
 	ErrWritesDisabled = errors.New("engine: writes disabled (manifest durability uncertain)")
+
+	// ErrSyncFailed is returned by Sync (the explicit durability
+	// barrier) when any flush/fsync needed to make previously
+	// acknowledged writes durable fails. It is distinct from the errors
+	// returned by Put/Delete/BatchPut: those acknowledge writes into the
+	// page cache under SyncOnPut=false, whereas a non-nil Sync result is
+	// an explicit, distinguishable statement that the durability
+	// guarantee does NOT hold. A caller that receives this error must
+	// not tell upstream it is safe to switch phases. The engine is not
+	// closed by the failure and keeps serving ordinary async requests
+	// with their default acknowledgement semantics.
+	ErrSyncFailed = errors.New("engine: durability barrier failed")
 )
 
 // BatchEntry is one operation inside a BatchPut. A non-Delete entry writes
@@ -180,13 +192,16 @@ const (
 	writeKindDelete
 	writeKindBatch
 	writeKindCompactCommit
+	writeKindBarrier
 )
 
 // writeRequest is one in-flight mutating operation sent from a caller
 // goroutine to the writer goroutine. The reply channel has capacity 1 so the
 // writer never blocks publishing a result. For Put/Delete, key/value carry
 // the operands. For Batch, entries carries the whole batch and key/value are
-// unused.
+// unused. A writeKindBarrier request carries no operands: it appends
+// nothing and only asks the writer to flush + fsync the active segment
+// before replying.
 type writeRequest struct {
 	kind    writeKind
 	key     []byte
@@ -788,6 +803,44 @@ func (db *DB) BatchPut(entries []BatchEntry) error {
 	return db.submit(req)
 }
 
+// Sync is the explicit durability barrier for the default asynchronous
+// acknowledgement mode (SyncOnPut=false). A batch loader fires ordinary
+// Put/Delete/BatchPut calls — each acknowledged when its bytes reach the
+// kernel page cache — and calls Sync once at the end of a phase before
+// telling upstream it may switch.
+//
+// Guarantee: when Sync returns nil, every write that had already returned
+// successfully on this DB before Sync was enqueued is flushed and fsynced
+// to stable storage and will survive a process kill or host crash (modulo
+// the platform fsync caveats in §9 of the design doc). This includes
+// writes that triggered segment rotation while in flight: rotation
+// fsyncs the sealed segment and persists the manifest before any append
+// lands on the new active segment, and Sync then fsyncs the current
+// active segment, so every segment holding acknowledged data is covered.
+//
+// Failure semantics: any flush/fsync error required for the barrier is
+// returned wrapping ErrSyncFailed — a result shape callers can
+// distinguish from a successful write. On failure the durability of
+// prior writes is unknown, so Sync must never be reported as success.
+// Sync does not close the DB, does not flip SyncOnPut, and does not
+// change the default page-cache acknowledgement semantics of later
+// ordinary Put/Delete/BatchPut calls; they keep behaving exactly as
+// Options.SyncOnPut prescribes.
+//
+// Ordering: like every other request, a barrier is serviced by the
+// single writer goroutine in enqueue order. All writes acknowledged
+// before Sync is called are therefore appended before the barrier's
+// fsync. A write enqueued after the barrier may be appended in the same
+// group-commit burst and ride the same fsync, which only strengthens
+// its durability — it never weakens the barrier's guarantee.
+func (db *DB) Sync() error {
+	req := &writeRequest{
+		kind:  writeKindBarrier,
+		reply: make(chan error, 1),
+	}
+	return db.submit(req)
+}
+
 // Read is the public-spec name for a point lookup; it forwards to Get.
 //
 // Why both Read and Get exist (instead of a single rename):
@@ -1010,24 +1063,43 @@ func (db *DB) writerLoop() {
 	}
 }
 
+// testBarrierSyncHook, when non-nil, is invoked inside processBurst's
+// sync step whenever the burst contains a writeKindBarrier request,
+// immediately after the real active-segment fsync. A non-nil hook error
+// is treated exactly as a failed fsync: every barrier in the burst is
+// replied to with ErrSyncFailed. Test-only fault injection — production
+// builds never set it.
+var testBarrierSyncHook func() error
+
 // processBurst appends every request in the burst to the active segment,
-// updates the keydir for each, performs a single fsync if SyncOnPut is set,
+// updates the keydir for each, performs a single fsync if one is needed,
 // and then replies to every caller. If a per-request error occurs (e.g.
 // encoding), only that caller is notified; the rest continue.
 //
+// A burst needs one fsync when either:
+//   - at least one request appended bytes while SyncOnPut=true (the
+//     existing group-commit path), or
+//   - the burst contains a Sync barrier (writeKindBarrier): the barrier
+//     must force a flush+fsync even under SyncOnPut=false and even when
+//     the burst itself appended nothing, because its whole purpose is
+//     to make previously acknowledged async writes durable.
+//
 // Active-segment fsync accounting is per-request, not OR'd across the
 // burst: only requests that actually appended bytes to the active segment
-// depend on the burst fsync, so an fsync failure must only be reported to
-// THOSE callers. A compaction-commit request (writeKindCompactCommit)
-// does not touch the active segment at all — its durability barrier is
-// its own manifest write inside handleCompactCommit — and so it must not
-// be poisoned by an unrelated active-segment fsync error, which would
-// otherwise cause the compactor's caller to roll back a manifest that is
-// already committed on disk and corrupt the on-disk state.
+// depend on the burst fsync for their own acknowledgement, so an fsync
+// failure must only be reported to THOSE callers (and to barrier
+// callers, whose explicit durability guarantee it breaks). A
+// compaction-commit request (writeKindCompactCommit) does not touch the
+// active segment at all — its durability barrier is its own manifest
+// write inside handleCompactCommit — and so it must not be poisoned by
+// an unrelated active-segment fsync error, which would otherwise cause
+// the compactor's caller to roll back a manifest that is already
+// committed on disk and corrupt the on-disk state.
 func (db *DB) processBurst(burst []*writeRequest) {
 	results := make([]error, len(burst))
 	appendedActive := make([]bool, len(burst))
 	anyActive := false
+	barriers := make([]int, 0, 1)
 
 	for i, req := range burst {
 		touchedActive, err := db.handleOne(req)
@@ -1036,20 +1108,42 @@ func (db *DB) processBurst(burst []*writeRequest) {
 			appendedActive[i] = true
 			anyActive = true
 		}
+		if req.kind == writeKindBarrier {
+			barriers = append(barriers, i)
+		}
 	}
 
-	// One fsync for the whole burst (if anything appended to the active).
-	if anyActive && db.opts.SyncOnPut {
-		if err := db.active.sync(); err != nil {
-			// Only poison the callers whose append depended on this fsync.
-			// Requests that did not touch the active (e.g. compact commits)
-			// have already durably persisted their state via a different
-			// path and must not be rolled back by an unrelated fsync error.
-			wrapped := fmt.Errorf("engine: fsync: %w", err)
+	// One fsync for the whole burst when sync-mode writes or an explicit
+	// barrier require it.
+	if (anyActive && db.opts.SyncOnPut) || len(barriers) > 0 {
+		syncErr := db.active.sync()
+		// Test-only fault point for the barrier path. Runs after the real
+		// fsync so an injected failure exercises exactly the
+		// error-propagation contract of Sync without needing a real disk
+		// fault.
+		if syncErr == nil && len(barriers) > 0 && testBarrierSyncHook != nil {
+			syncErr = testBarrierSyncHook()
+		}
+		if syncErr != nil {
+			// Poison the callers whose append depended on this fsync.
+			// Requests that did not touch the active (e.g. compact
+			// commits) have already durably persisted their state via a
+			// different path and must not be rolled back by an unrelated
+			// fsync error.
+			wrapped := fmt.Errorf("engine: fsync: %w", syncErr)
 			for i := range results {
 				if appendedActive[i] {
 					results[i] = wrapped
 				}
+			}
+			// The barrier's result must be distinguishable from a
+			// successful write: wrap the platform error in ErrSyncFailed
+			// so callers can errors.Is it and refuse to switch phases.
+			// Both sentinels are wrapped with %w (Go 1.20+ multi-wrap)
+			// so errors.Is matches ErrSyncFailed and the root I/O error.
+			barrierErr := fmt.Errorf("%w: active segment fsync: %w", ErrSyncFailed, syncErr)
+			for _, i := range barriers {
+				results[i] = barrierErr
 			}
 		}
 	}
@@ -1084,6 +1178,15 @@ func (db *DB) handleOne(req *writeRequest) (bool, error) {
 		// Compact commit has its own durability barrier (writeManifest);
 		// it does not touch the active segment, so appendedActive=false.
 		return false, db.handleCompactCommit(req.compact)
+	}
+	if req.kind == writeKindBarrier {
+		// A barrier appends nothing and never rotates on its own; its
+		// flush+fsync is performed once for the whole burst in
+		// processBurst (which still runs when the burst contains only
+		// barriers). appendedActive=false so an fsync failure is
+		// reported through the dedicated ErrSyncFailed path rather than
+		// the sync-mode write error path.
+		return false, nil
 	}
 	rec := record{
 		key: req.key,

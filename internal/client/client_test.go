@@ -151,6 +151,43 @@ func TestClientPing(t *testing.T) {
 	}
 }
 
+func TestClientSyncOK(t *testing.T) {
+	var sawOp wire.Op
+	conn, _ := newMockPair(t, func(req wire.Request) [][2]any {
+		sawOp = req.Op()
+		if _, ok := req.(*wire.SyncRequest); !ok {
+			t.Errorf("server saw %T, want *wire.SyncRequest", req)
+		}
+		return [][2]any{okFrame(nil)}
+	})
+	c := newTestClient(t, conn)
+	if err := c.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if sawOp != wire.OpSync {
+		t.Fatalf("server saw opcode %v, want SYNC", sawOp)
+	}
+}
+
+// TestClientSyncFailureReturnsRemoteError pins requirement 2 on the
+// client: a failed barrier is a *wire.RemoteError (never nil), so the
+// loader's phase-switch logic can tell it apart from a successful
+// barrier/write.
+func TestClientSyncFailureReturnsRemoteError(t *testing.T) {
+	conn, _ := newMockPair(t, func(req wire.Request) [][2]any {
+		return [][2]any{errFrame(wire.StatusInternal, "active segment fsync: boom")}
+	})
+	c := newTestClient(t, conn)
+	err := c.Sync()
+	var re *wire.RemoteError
+	if !errors.As(err, &re) {
+		t.Fatalf("Sync: err = %v (%T), want *wire.RemoteError", err, err)
+	}
+	if re.Status != wire.StatusInternal {
+		t.Fatalf("RemoteError.Status = %v, want INTERNAL", re.Status)
+	}
+}
+
 func TestClientStats(t *testing.T) {
 	conn, _ := newMockPair(t, func(req wire.Request) [][2]any {
 		_ = req.(*wire.StatsRequest)

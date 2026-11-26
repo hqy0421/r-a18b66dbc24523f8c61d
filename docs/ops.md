@@ -117,6 +117,43 @@ If you set `--sync-on-put=true`, expect single-key Put latency in the
 hardware). The compliance gate measures this; see `make
 compliance-heavy`.
 
+### 3.1 Explicit durability barrier (`sync`)
+
+Batch loaders normally want async acknowledgements for the whole load
+(high throughput) but still need a hard durability point before telling
+an upstream system it may switch phases — for example, before flipping a
+feature flag, retiring a write queue, or cutting over consumers. The
+`sync` operation provides that point without changing the default
+acknowledgement mode:
+
+```bash
+# ... stream ordinary async puts ...
+little-db batch --plain - < phase-23.ndjson
+little-db sync        # blocks until everything acked so far is fsynced
+```
+
+Guarantees:
+
+- On success, **every write that had already been acknowledged on the
+  server before `sync` was enqueued is flushed and fsynced** and will
+  survive a process kill or host crash. This includes batches that
+  rotated through one or more segments while being written: rotation
+  fsyncs the sealed segment and persists the manifest before appending
+  to the new active segment, and the barrier fsyncs the current active
+  segment, so every segment holding acknowledged data is covered.
+- A failed barrier returns a non-OK response (`INTERNAL` on an fsync
+  failure; `CLOSED` against a shutting-down or write-disabled engine).
+  That result is deliberately distinct from a successful write: do not
+  treat the phase as durable unless `sync` returns OK. The CLI exits
+  non-zero (`3` for `INTERNAL`, `5` for `CLOSED`/`OVERLOAD`).
+- A successful barrier does **not** close the server and does **not**
+  flip `--sync-on-put`. Later ordinary requests keep whatever
+  acknowledgement semantics the engine was configured with; async stays
+  async.
+- The barrier is connection-agnostic — it is engine-global, so it
+  covers acknowledged writes from every client connection, not just the
+  one that issued it.
+
 ---
 
 ## 4. Compaction

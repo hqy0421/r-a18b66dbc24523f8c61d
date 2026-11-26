@@ -479,6 +479,40 @@ func runStats(args []string, stdout, stderr io.Writer) int {
 }
 
 // ---------------------------------------------------------------------
+// sync (explicit durability barrier)
+// ---------------------------------------------------------------------
+
+// runSync drives the SYNC opcode: it returns exitOK only once the server
+// has flushed and fsynced every segment holding writes acknowledged
+// before this call, including segments rotated during the load phase.
+// Any barrier failure is surfaced through classifyErr (INTERNAL → exit 3,
+// CLOSED/OVERLOAD → exit 5, transport trouble → exit 1), so a non-zero
+// exit is always distinguishable from a successful barrier and loaders
+// can gate their phase switch on it.
+func runSync(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	co := registerConnFlags(fs)
+	if err := parseFlags(fs, args); err != nil {
+		return exitUsage
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "sync: takes no positional args")
+		return exitUsage
+	}
+	c, code := dialClient(co, stderr)
+	if code != exitOK {
+		return code
+	}
+	defer c.Close()
+	if err := c.Sync(); err != nil {
+		return classifyErr(err, stderr)
+	}
+	fmt.Fprintln(stdout, "synced")
+	return exitOK
+}
+
+// ---------------------------------------------------------------------
 // range
 // ---------------------------------------------------------------------
 

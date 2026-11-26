@@ -6,6 +6,18 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Explicit durability barrier: engine `DB.Sync()`, wire opcode `SYNC`
+  (`0x08`, empty request/response bodies), `Client.Sync()`, and the
+  `little-db sync` CLI subcommand. A successful barrier flushes and
+  fsyncs every segment holding previously acknowledged writes —
+  including batches that rotated or were compacted in the meantime — so
+  bulk loaders get one restart-safety point at a phase boundary without
+  enabling per-write fsync. A failed barrier returns a distinct
+  non-OK/`ErrSyncFailed` result (never a false success), and the
+  barrier neither closes the service nor changes the default async
+  acknowledgement semantics of later writes.
+
 ## [0.1.0] - 2026-05-28
 
 Initial public release.

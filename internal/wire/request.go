@@ -72,6 +72,14 @@ type StatsRequest struct{}
 
 func (*StatsRequest) Op() Op { return OpStats }
 
+// SyncRequest carries a SYNC command: the explicit durability barrier.
+// Body is empty; the server flushes and fsyncs every segment holding
+// previously acknowledged writes before replying OK. A non-OK response
+// means the barrier did not confirm durability.
+type SyncRequest struct{}
+
+func (*SyncRequest) Op() Op { return OpSync }
+
 // DecodeRequest parses a request body (the bytes after the opcode in a
 // frame) into a Request. The opcode is passed separately because the
 // caller has already read the frame.
@@ -110,6 +118,11 @@ func DecodeRequest(op Op, body []byte) (Request, error) {
 			return nil, asProtocolErr("STATS: expected empty body, got %d bytes", len(body))
 		}
 		return &StatsRequest{}, nil
+	case OpSync:
+		if len(body) != 0 {
+			return nil, asProtocolErr("SYNC: expected empty body, got %d bytes", len(body))
+		}
+		return &SyncRequest{}, nil
 	default:
 		return nil, asProtocolErr("unknown opcode 0x%02x", uint8(op))
 	}
@@ -329,6 +342,8 @@ func encodeRequestBody(req Request) ([]byte, error) {
 	case *PingRequest:
 		return nil, nil
 	case *StatsRequest:
+		return nil, nil
+	case *SyncRequest:
 		return nil, nil
 	default:
 		return nil, asProtocolErr("unknown request type %T", req)

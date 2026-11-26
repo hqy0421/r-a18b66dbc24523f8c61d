@@ -248,6 +248,22 @@ func (c *Client) Stats() (keyCount, bytesOnDisk uint64, err error) {
 	return wire.DecodeStatsOK(body)
 }
 
+// Sync issues the explicit durability barrier. It returns nil only after
+// the server has flushed and fsynced every segment holding writes that
+// were acknowledged before this call. A non-nil *wire.RemoteError
+// (typically INTERNAL on an fsync failure, CLOSED on a shutting-down or
+// write-disabled engine) is a result distinct from a successful write:
+// the caller must not report the phase as durable. Sync never changes
+// the server's default acknowledgement semantics for later ordinary
+// requests.
+func (c *Client) Sync() error {
+	status, body, err := c.roundTripUnary(&wire.SyncRequest{})
+	if err != nil {
+		return err
+	}
+	return statusToErr(status, body)
+}
+
 // ReadKeyRange streams (key, value) pairs in [start, end). Either bound
 // may be nil for open-ended. For each page, pageFn is invoked with the
 // decoded pairs; if pageFn returns false, the stream is abandoned and

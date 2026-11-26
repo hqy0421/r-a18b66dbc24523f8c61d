@@ -114,6 +114,7 @@ func TestRequestRoundTrip(t *testing.T) {
 		&ReadKeyRangeRequest{Start: []byte("k"), End: []byte("k")}, // equal
 		&PingRequest{},
 		&StatsRequest{},
+		&SyncRequest{},
 	}
 	for _, req := range cases {
 		t.Run(req.Op().String(), func(t *testing.T) {
@@ -171,6 +172,9 @@ func requestsEqual(a, b Request) bool {
 		return ok
 	case *StatsRequest:
 		_, ok := b.(*StatsRequest)
+		return ok
+	case *SyncRequest:
+		_, ok := b.(*SyncRequest)
 		return ok
 	}
 	return false
@@ -257,6 +261,7 @@ func TestDecodeRequestRejectsInvalid(t *testing.T) {
 		}()},
 		{"PING with body", OpPing, []byte{0x01}},
 		{"STATS with body", OpStats, []byte{0x01}},
+		{"SYNC with body", OpSync, []byte{0x01}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -529,6 +534,53 @@ func TestDecodeRangeFrameInvalid(t *testing.T) {
 				t.Fatalf("want *ProtocolError, got %T %v", err, err)
 			}
 		})
+	}
+}
+
+// --- SYNC opcode ---------------------------------------------------------
+
+// TestSyncRequestEncoding pins the wire shape of the durability barrier:
+// opcode 0x08 with an empty body, encoding to the smallest possible frame
+// (4-byte length prefix + 1 tag byte, no body), and decoding back to a
+// *SyncRequest. PING/STATS share the empty-body shape; this guards
+// against accidental opcode renumbering.
+func TestSyncRequestEncoding(t *testing.T) {
+	if OpSync != 0x08 {
+		t.Fatalf("OpSync = 0x%02x, want 0x08", uint8(OpSync))
+	}
+	if OpSync.String() != "SYNC" {
+		t.Fatalf("OpSync.String() = %q, want SYNC", OpSync.String())
+	}
+
+	frame, err := EncodeRequest(&SyncRequest{})
+	if err != nil {
+		t.Fatalf("EncodeRequest: %v", err)
+	}
+	// payload_len=1 (tag only), then the tag.
+	if len(frame) != 5 {
+		t.Fatalf("SYNC frame len = %d, want 5 (length prefix + tag)", len(frame))
+	}
+	wantLen := binary.BigEndian.Uint32(frame[0:4])
+	if wantLen != 1 {
+		t.Fatalf("SYNC payload_len = %d, want 1", wantLen)
+	}
+	if frame[4] != uint8(OpSync) {
+		t.Fatalf("SYNC tag = 0x%02x, want 0x08", frame[4])
+	}
+
+	tag, body, err := ReadFrame(bytes.NewReader(frame))
+	if err != nil {
+		t.Fatalf("ReadFrame: %v", err)
+	}
+	if tag != uint8(OpSync) || len(body) != 0 {
+		t.Fatalf("decoded tag=0x%02x bodyLen=%d, want tag=0x08 empty body", tag, len(body))
+	}
+	req, err := DecodeRequest(OpSync, body)
+	if err != nil {
+		t.Fatalf("DecodeRequest: %v", err)
+	}
+	if _, ok := req.(*SyncRequest); !ok {
+		t.Fatalf("decoded type = %T, want *SyncRequest", req)
 	}
 }
 

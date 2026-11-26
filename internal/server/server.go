@@ -321,6 +321,8 @@ func reqMeta(req wire.Request) (op string, keyLen, valLen, entries int) {
 		return "ping", 0, 0, 0
 	case *wire.StatsRequest:
 		return "stats", 0, 0, 0
+	case *wire.SyncRequest:
+		return "sync", 0, 0, 0
 	case *wire.ReadKeyRangeRequest:
 		return "range", len(r.Start) + len(r.End), 0, 0
 	default:
@@ -432,6 +434,18 @@ func (s *Server) dispatchOnce(conn net.Conn, req wire.Request) (wire.Status, err
 	case *wire.StatsRequest:
 		st := s.db.Stats()
 		return wire.StatusOK, s.writeFrame(conn, uint8(wire.StatusOK), wire.EncodeStatsOK(st.KeyCount, st.BytesOnDisk))
+
+	case *wire.SyncRequest:
+		// Explicit durability barrier. An OK frame means every
+		// previously acknowledged write on this connection's engine is
+		// fsynced; a non-OK frame (INTERNAL on fsync failure, CLOSED if
+		// the engine is shut down / write-disabled) means the barrier
+		// did not confirm and the client must not treat the phase as
+		// durable.
+		if err := s.db.Sync(); err != nil {
+			return s.writeEngineErr(conn, err)
+		}
+		return wire.StatusOK, s.writeFrame(conn, uint8(wire.StatusOK), nil)
 
 	case *wire.ReadKeyRangeRequest:
 		return s.handleRange(conn, r)
@@ -566,6 +580,13 @@ func classifyEngineErr(err error) (wire.Status, string) {
 		// a generic INTERNAL. The full error string carries the
 		// distinguishing detail for human operators.
 		return wire.StatusClosed, err.Error()
+	case errors.Is(err, engine.ErrSyncFailed):
+		// The explicit durability barrier could not confirm. This is
+		// a real server-side I/O failure, not a client mistake, so it
+		// is INTERNAL — crucially never OK, so the client can tell a
+		// failed barrier from a successful write and refuse to switch
+		// phases.
+		return wire.StatusInternal, err.Error()
 	case errors.Is(err, engine.ErrEmptyKey),
 		errors.Is(err, engine.ErrKeyTooLarge),
 		errors.Is(err, engine.ErrValueTooLarge),
